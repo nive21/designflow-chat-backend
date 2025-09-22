@@ -1,73 +1,16 @@
-require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
+const dotenv = require("dotenv");
 const axios = require("axios");
+const { getSalesforceData } = require("./salesforce");
+
+dotenv.config();
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Env vars
-const {
-  SF_CLIENT_ID,
-  SF_CLIENT_SECRET,
-  SF_USERNAME,
-  SF_PASSWORD,
-  PERPLEXITY_API_KEY,
-} = process.env;
-
-let SF_ACCESS_TOKEN = null;
-let SF_INSTANCE_URL = null;
-
-// 🔑 Step 1: Authenticate with Salesforce
-async function authenticateSalesforce() {
-  try {
-    const res = await axios.post(
-      "https://login.salesforce.com/services/oauth2/token",
-      new URLSearchParams({
-        grant_type: "password",
-        client_id: SF_CLIENT_ID,
-        client_secret: SF_CLIENT_SECRET,
-        username: SF_USERNAME,
-        password: SF_PASSWORD, // append security token if enabled
-      }),
-      { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
-    );
-
-    SF_ACCESS_TOKEN = res.data.access_token;
-    SF_INSTANCE_URL = res.data.instance_url;
-    console.log("✅ Salesforce Authenticated");
-  } catch (err) {
-    console.error(
-      "❌ Salesforce Auth failed:",
-      err.response?.data || err.message
-    );
-  }
-}
-
-// 🔎 Step 2: Query Salesforce Data
-async function getSalesforceData(query) {
-  if (!SF_ACCESS_TOKEN) await authenticateSalesforce();
-  try {
-    const res = await axios.get(
-      `${SF_INSTANCE_URL}/services/data/v61.0/query`,
-      {
-        params: { q: query },
-        headers: { Authorization: `Bearer ${SF_ACCESS_TOKEN}` },
-      }
-    );
-    console.log("✅ Fetched Salesforce Data", res.data.records);
-    return res.data.records;
-  } catch (err) {
-    console.error(
-      "Error fetching Salesforce data:",
-      err.response?.data || err.message
-    );
-    return [];
-  }
-}
-
-// 🤖 Step 3: Call Perplexity API
+// --- Call Perplexity ---
 async function askPerplexity(question, context) {
   try {
     const prompt = `
@@ -75,15 +18,15 @@ async function askPerplexity(question, context) {
       The customer asked: "${question}"
 
       Here are the available products and their prices:
-      ${context.map((p) => `${p.Product2.Name}: ${p.UnitPrice}`).join("\n")}
+      ${context.map((p) => `${p.Product2.Name}: $${p.UnitPrice}`).join("\n")}
 
       Generate a friendly quote for the customer including:
-      - Product recommendations that match their preferences
+      - Product recommendations
       - Unit prices
       - Total price
-      - Optional short description
+      - Short descriptions
 
-      Respond as if you are giving a clear quote to the customer.
+      Limit to 950 characters.
     `;
 
     const res = await axios.post(
@@ -99,51 +42,89 @@ async function askPerplexity(question, context) {
           { role: "user", content: prompt },
         ],
       },
-      {
-        headers: {
-          Authorization: `Bearer ${PERPLEXITY_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-      }
+      { headers: { Authorization: `Bearer ${process.env.PERPLEXITY_API_KEY}` } }
     );
 
-    // console.log("✅ Perplexity Response:", res.data);
     return res.data.choices[0].message.content;
   } catch (err) {
     console.error(
-      "Error calling Perplexity:",
+      "❌ Error calling Perplexity:",
       err.response?.data || err.message
     );
     return "Error reaching Perplexity";
   }
 }
 
-// 📌 Step 4: API Endpoint for frontend
+// --- Call OpenAI DALL·E ---
+async function visualizeProducts(description) {
+  try {
+    const res = await axios.post(
+      "https://api.openai.com/v1/images/generations",
+      {
+        model: "dall-e-2",
+        prompt: description,
+        size: "512x512",
+      },
+      { headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` } }
+    );
+
+    return res.data.data[0].url;
+  } catch (err) {
+    console.error(
+      "❌ Error calling OpenAI:",
+      err.response?.data || err.message
+    );
+    return null;
+  }
+}
+
+// --- API endpoint: Analyze & generate quote ---
 app.post("/analyze", async (req, res) => {
   const { question } = req.body;
 
-  // Example: pull sample inventory data
   const inventory = await getSalesforceData(
-    `SELECT 
-        Product2.Name, 
-        Product2.Description, 
-        UnitPrice, 
-        Id
-    FROM PricebookEntry
-    WHERE Pricebook2.IsStandard = true
-      AND IsActive = true
-    LIMIT 10
-    `
+    `SELECT Product2.Name, Product2.Description, UnitPrice, Id
+     FROM PricebookEntry
+     WHERE Pricebook2.IsStandard = true AND IsActive = true
+     LIMIT 10`
   );
 
-  // Send to Perplexity with Salesforce context
-  const answer = await askPerplexity(question, inventory);
+  // Get Perplexity answer
+  let answer = await askPerplexity(question, inventory);
 
-  res.json({ answer });
+  // Clean formatting
+  answer = answer
+    .replace(/<[^>]*>/g, "") // remove HTML tags
+    .replace(/\[([^\]]+)\]\([^\)]+\)/g, "$1") // remove markdown links
+    .replace(/<b>(.*?)<\/b>/g, "**$1**") // convert HTML bold to **
+    .trim();
+
+  // Build table data
+  const tableData = inventory.map((item) => ({
+    name: item.Product2.Name,
+    description: item.Product2.Description,
+    price: item.UnitPrice,
+  }));
+
+  // Compute total
+  const total = tableData.reduce((acc, item) => acc + item.price, 0);
+
+  res.json({ answer, tableData, total });
 });
 
-// Start server
-app.listen(5000, async () => {
-  console.log("🚀 Backend running on http://localhost:5000");
-  await authenticateSalesforce();
+// --- API endpoint: Visualize products ---
+app.post("/visualize-products", async (req, res) => {
+  const { description } = req.body;
+  const maxLen = 950;
+  const imageUrl = await visualizeProducts(
+    description.length > maxLen ? description.slice(0, maxLen) : description
+  );
+  if (!imageUrl) {
+    return res.status(500).json({ error: "Image generation failed" });
+  }
+
+  res.json({ imageUrl });
 });
+
+const PORT = 5000;
+app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
