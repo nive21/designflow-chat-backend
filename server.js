@@ -86,18 +86,14 @@ app.post("/analyze", async (req, res) => {
     `SELECT Product2.Name, Product2.Description, UnitPrice, Id
      FROM PricebookEntry
      WHERE Pricebook2.IsStandard = true AND IsActive = true
-     LIMIT 10`
+     LIMIT 30`
   );
 
   // Get Perplexity answer
   let answer = await askPerplexity(question, inventory);
 
   // Clean formatting
-  answer = answer
-    .replace(/<[^>]*>/g, "") // remove HTML tags
-    .replace(/\[([^\]]+)\]\([^\)]+\)/g, "$1") // remove markdown links
-    .replace(/<b>(.*?)<\/b>/g, "**$1**") // convert HTML bold to **
-    .trim();
+  answer = answer.replace(/\[\d+\]/g, "").trim();
 
   // Build table data
   const tableData = inventory.map((item) => ({
